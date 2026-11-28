@@ -5,9 +5,9 @@ const path = require('path');
 const GITHUB_TOKEN = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
 const OWNER = 'pharmcoder-kr';
 const REPO = 'prescription';
-const VERSION = '1.3.60';
+const VERSION = '1.3.61';
 const TAG = `v${VERSION}`;
-const RELEASE_TITLE = `v${VERSION} - 이팜 DAT 처방전 연동`;
+const RELEASE_TITLE = `v${VERSION} - 당일 블랙박스 로그 보존 강화`;
 
 async function createRelease() {
   if (!GITHUB_TOKEN) {
@@ -16,16 +16,24 @@ async function createRelease() {
     process.exit(1);
   }
 
-  const releaseNotes = `## v${VERSION}: 이팜 신규 DAT 처방전 포맷 지원
+  const releaseNotes = `## v${VERSION}: 당일 블랙박스 로그 보존 강화
 
-### 주요 변경사항
-- **이팜 DAT 파싱**: 소수 1회량(\`0.25\`, \`0.5\`, \`8.5\` 등)이 숫자로 들어간 \`.dat\` 파일을 인식합니다
-- **기존 TXT 유지**: 구형 JVM 문자코드(\`a\`~\`x\`) \`.txt\` 양식도 그대로 지원합니다
-- **파일 감시**: 이팜 선택 시 \`.txt\` / \`.dat\` 모두 자동 감지합니다
-- **총량 계산**: DAT는 \`1회량 × 횟수 × 일수\`로 총량을 계산해 조제 연동합니다
+### 주요 변경사항 (PC)
+- **ESP 스냅샷 merge 누적**: 전원 리셋 후 짧은 로그만 와도 PC에 쌓아 둔 오전~직전 기록을 덮어쓰지 않고 이어 붙입니다
+- **스냅샷 주기 단축**: 3분 → 90초
+- **이벤트 스냅샷**: 연결/재연결 직후, 분주 접수 후(5초·45초·2분) 자동 저장
+- **문제사항 전송**: \`병합(권장)\` 섹션을 추가해 실시간+PC누적본을 우선 포함
+- **날짜 폴더**: UTC가 아닌 로컬 날짜(\`YYYY-MM-DD\`)로 당일 디렉터리 관리
+
+### 권장 펌웨어
+- ESP FW **1.0.71**과 함께 사용하면 기기 LittleFS 당일 로그도 더 안정적으로 남습니다
+  - NTP 전 \`bootday\` → 당일 파일 merge
+  - 펌프 ON 직전·분주 직후 \`bbFlushNow()\`
+  - 리셋 사유 문자열 기록
 
 ### 참고
-- ESP32로는 기존과 같이 총량을 **정수 mL로 올림**(\`Math.ceil\`)해 전달합니다 (예: 76.5 → 77)
+- PC 앱만 업데이트해도 스냅샷 merge·문제사항 병합본은 바로 적용됩니다
+- 펌웨어 1.0.71은 Arduino에서 별도 빌드/OTA 필요합니다
 
 ## 설치 방법
 아래의 \`auto-syrup-setup-${VERSION}.exe\` 파일을 다운로드하여 실행하세요.

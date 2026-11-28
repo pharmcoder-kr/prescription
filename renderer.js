@@ -100,7 +100,7 @@ let pharmacyStatus = null; // 약국 승인 상태 (null, 'pending', 'active', '
 let loginMode = null; // 로그인 모드 ('logged_in', 'no_login', null)
 let parseEnabled = false; // 파싱 기능 활성화 여부
 let espLogSnapshotInterval = null; // ESP 블랙박스 주기 스냅샷
-const ESP_LOG_SNAPSHOT_INTERVAL_MS = 3 * 60 * 1000; // 3분
+const ESP_LOG_SNAPSHOT_INTERVAL_MS = 90 * 1000; // 90초 — 당일 블랙박스 누적 강화
 
 // ============================================
 // 약국 승인 상태 확인
@@ -1028,47 +1028,59 @@ async function cacheDeviceVersionInfo(mac, ip) {
     }
 }
 
-/** 연결된 기기 ESP /logs 를 PC에 주기 스냅샷 (전원 재부팅 전 기록 보존) */
-async function snapshotEspLogsForConnectedDevices() {
-    const entries = Object.entries(connectedDevices).filter(([, d]) => d.status === '연결됨');
-    for (const [mac, d] of entries) {
-        if (dispensingDevices.has(d.ip)) continue;
-        try {
-            const today = moment().format('YYYY-MM-DD');
-            const response = await axios.get(`http://${d.ip}/logs`, {
-                params: { date: today },
-                timeout: 20000,
+/** 단일 기기 ESP /logs → PC 당일 스냅샷 merge 저장 */
+async function snapshotEspLogForDevice(mac, opts = {}) {
+    const d = connectedDevices[mac];
+    if (!d || d.status !== '연결됨' || !d.ip) return { ok: false, reason: 'not_connected' };
+    // 분주 HTTP 직중이면 스킵(옵션으로 강제 가능). 실제 펌프 중에도 /logs 는 보통 가능.
+    if (!opts.force && dispensingDevices.has(d.ip)) return { ok: false, reason: 'dispensing' };
+    try {
+        const today = moment().format('YYYY-MM-DD');
+        const response = await axios.get(`http://${d.ip}/logs`, {
+            params: { date: today },
+            timeout: 20000,
+            responseType: 'text',
+            transformResponse: [(data) => data]
+        });
+        let logText = typeof response.data === 'string' ? response.data : String(response.data ?? '');
+        if (!logText || logText.startsWith('(no log') || logText.startsWith('(no logs')) {
+            const fallback = await axios.get(`http://${d.ip}/logs`, {
+                timeout: 15000,
                 responseType: 'text',
                 transformResponse: [(data) => data]
             });
-            const logText = typeof response.data === 'string' ? response.data : String(response.data ?? '');
-            if (!logText || logText.startsWith('(no log') || logText.startsWith('(no logs')) {
-                // date= 미지원 구펌웨어면 기본 /logs 재시도
-                const fallback = await axios.get(`http://${d.ip}/logs`, {
-                    timeout: 15000,
-                    responseType: 'text',
-                    transformResponse: [(data) => data]
-                });
-                const fb = typeof fallback.data === 'string' ? fallback.data : String(fallback.data ?? '');
-                await ipcRenderer.invoke('blackbox:save-esp-snapshot', {
-                    mac,
-                    ip: d.ip,
-                    nickname: d.nickname,
-                    logText: fb
-                });
-            } else {
-                await ipcRenderer.invoke('blackbox:save-esp-snapshot', {
-                    mac,
-                    ip: d.ip,
-                    nickname: d.nickname,
-                    logText
-                });
-            }
-            await cacheDeviceVersionInfo(mac, d.ip);
-        } catch (e) {
-            // 조용히 실패 — 다음 주기에 재시도
-            console.warn(`[blackbox] ESP 스냅샷 실패 ${d.ip}:`, e.message);
+            logText = typeof fallback.data === 'string' ? fallback.data : String(fallback.data ?? '');
         }
+        const saved = await ipcRenderer.invoke('blackbox:save-esp-snapshot', {
+            mac,
+            ip: d.ip,
+            nickname: d.nickname,
+            logText
+        });
+        await cacheDeviceVersionInfo(mac, d.ip);
+        return { ok: true, saved };
+    } catch (e) {
+        console.warn(`[blackbox] ESP 스냅샷 실패 ${d.ip}:`, e.message);
+        return { ok: false, reason: e.message };
+    }
+}
+
+/** 연결된 기기 ESP /logs 를 PC에 주기 스냅샷 (merge 누적 — 전원 재부팅 대비) */
+async function snapshotEspLogsForConnectedDevices() {
+    const entries = Object.entries(connectedDevices).filter(([, d]) => d.status === '연결됨');
+    for (const [mac] of entries) {
+        await snapshotEspLogForDevice(mac);
+    }
+}
+
+/** 분주 접수 직후·완료 추정 시점에 스냅샷 (요청 줄 + 결과 줄 보존) */
+function scheduleEspBlackboxAfterDispense(mac) {
+    if (!mac) return;
+    const delays = [5000, 45000, 120000]; // 5초·45초·2분
+    for (const ms of delays) {
+        setTimeout(() => {
+            snapshotEspLogForDevice(mac, { force: true }).catch(() => {});
+        }, ms);
     }
 }
 
@@ -1077,7 +1089,7 @@ function startEspLogSnapshotLoop() {
     // 시작 후 약간 뒤 1회, 이후 주기
     setTimeout(() => {
         snapshotEspLogsForConnectedDevices().catch(() => {});
-    }, 15000);
+    }, 10000);
     espLogSnapshotInterval = setInterval(() => {
         snapshotEspLogsForConnectedDevices().catch(() => {});
     }, ESP_LOG_SNAPSHOT_INTERVAL_MS);
@@ -1793,6 +1805,10 @@ async function connectToDeviceByMac(mac, silent = false) {
                         }
 
                     cacheDeviceVersionInfo(mac, ip).catch(() => {});
+                    // 재연결·부팅 직후 당일 로그를 PC에 즉시 merge 보존
+                    setTimeout(() => {
+                        snapshotEspLogForDevice(mac, { force: true }).catch(() => {});
+                    }, 3000);
                     
                     updateConnectedTable();
                     updateMedicineColors();
@@ -4449,6 +4465,12 @@ async function startDispensingInternal(receiptNumber, isAuto = false) {
                 dispensingDevices.delete(device.ip); // 조제 중인 기기 목록에서 제거
                 
                 logMessage(`${medicine.pill_name} 데이터 전송 완료`);
+                if (device && device.ip) {
+                    const macForBb = Object.keys(connectedDevices).find(
+                        (m) => connectedDevices[m] && connectedDevices[m].ip === device.ip
+                    );
+                    if (macForBb) scheduleEspBlackboxAfterDispense(macForBb);
+                }
             } else {
                 const device = Object.values(connectedDevices).find(d => d.pill_code === medicine.pill_code);
                 if (device) {
@@ -5051,6 +5073,17 @@ async function submitDeviceIssue() {
             espLiveClean = live.text || '';
         }
 
+        // 실시간+PC누적 merge — 리셋으로 live가 짧아도 오전~사고 구간 보존
+        const mergedRes = await ipcRenderer.invoke('blackbox:merge-esp-logs', {
+            texts: [espSnap, espLiveClean],
+            date: today
+        });
+        const espMerged =
+            (mergedRes && mergedRes.text) ||
+            espSnap ||
+            espLiveClean ||
+            '';
+
         const metaLines = [
             `reported_at=${new Date().toISOString()}`,
             `date=${today}`,
@@ -5063,12 +5096,16 @@ async function submitDeviceIssue() {
             `esp_live_ok=${live.ok}`,
             `pc_app_log_chars=${appLog.length}`,
             `pc_esp_snap_chars=${espSnap.length}`,
-            `esp_live_chars=${espLiveClean.length}`
+            `esp_live_chars=${espLiveClean.length}`,
+            `esp_merged_chars=${espMerged.length}`
         ].join('\n');
 
         const log_text = [
             '===== [메타] =====',
             metaLines,
+            '',
+            '===== [ESP 블랙박스 당일 / 병합(권장)] =====',
+            espMerged || '(없음)',
             '',
             '===== [ESP 블랙박스 당일 / 실시간] =====',
             espLiveClean || (live.ok ? '(당일·유효 로그 없음 — GET / 폴링 등 제외 후)' : '(없음)'),
@@ -6322,6 +6359,8 @@ function createManualRow(initMac = null, initTotal = '') {
             dispensingDevices.delete(device.ip); // 조제 중인 기기 목록에서 제거
             updateStatus();
             saveManualRowsState();
+            // 당일 블랙박스: 분주 요청·결과 구간을 PC에 누적
+            scheduleEspBlackboxAfterDispense(selectedMac);
             
         } catch (error) {
             updateManualStatus(statusId, '실패');

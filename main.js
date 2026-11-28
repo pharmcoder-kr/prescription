@@ -1578,11 +1578,19 @@ ipcMain.handle('auth:logout', async () => {
 
 // ── 로컬 블랙박스 (당일 PC 앱 로그 + ESP 스냅샷) ─────────────────────────────
 const BLACKBOX_MAX_APP_LOG_BYTES = 2 * 1024 * 1024;
-const BLACKBOX_MAX_ESP_SNAP_BYTES = 1 * 1024 * 1024;
+const BLACKBOX_MAX_ESP_SNAP_BYTES = 2 * 1024 * 1024; // 당일 누적 merge용
 const BLACKBOX_MAX_BUNDLE_CHARS = 900000; // ~900KB 텍스트 (서버 전송 상한)
 
+/** 로컬 달력 날짜 (UTC ISO 날짜와 혼동 방지 — 한국 자정 전후) */
+function blackboxLocalDay(date = new Date()) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 function blackboxDayDir(dateStr) {
-  const day = dateStr || new Date().toISOString().slice(0, 10);
+  const day = dateStr || blackboxLocalDay();
   const dir = path.join(app.getPath('userData'), 'blackbox', day);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   return { day, dir };
@@ -1619,6 +1627,68 @@ function blackboxReadFileCapped(filePath, maxChars) {
   }
 }
 
+function blackboxSplitLines(text) {
+  return String(text || '')
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0);
+}
+
+/**
+ * ESP 당일 로그 두 본문을 누적 병합.
+ * - 한쪽이 다른 쪽을 포함하면 더 긴(완전한) 쪽 유지
+ * - 끝/앞 겹치면 overlap 기준으로 append
+ * - 겹침 없음(리셋 후 짧은 로그만 온 경우) → 기존 + 신규 이어붙임
+ */
+function mergeEspDayLogLines(prevText, nextText) {
+  const prev = blackboxSplitLines(prevText);
+  const next = blackboxSplitLines(nextText);
+  if (!prev.length) return next.join('\n');
+  if (!next.length) return prev.join('\n');
+
+  const prevJoined = prev.join('\n');
+  const nextJoined = next.join('\n');
+
+  // next가 prev를 포함(펌웨어가 당일 append 유지)하면 next 채택
+  if (
+    next.length >= prev.length &&
+    nextJoined.includes(prev[0]) &&
+    nextJoined.includes(prev[prev.length - 1])
+  ) {
+    return nextJoined;
+  }
+  // prev가 next를 포함(신규가 짧음)하면 prev 유지
+  if (
+    prev.length >= next.length &&
+    prevJoined.includes(next[0]) &&
+    prevJoined.includes(next[next.length - 1])
+  ) {
+    return prevJoined;
+  }
+
+  // 접미사/접두사 overlap
+  let bestK = 0;
+  const maxK = Math.min(prev.length, next.length);
+  for (let k = 1; k <= maxK; k++) {
+    let ok = true;
+    for (let i = 0; i < k; i++) {
+      if (prev[prev.length - k + i] !== next[i]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) bestK = k;
+  }
+  if (bestK > 0) {
+    return prev.concat(next.slice(bestK)).join('\n');
+  }
+
+  // 리셋으로 ESP가 짧게 다시 시작된 경우: PC에 있던 오전~사고 직전을 보존
+  return prev
+    .concat([`----- PC blackbox merge (ESP restart gap) ${new Date().toISOString()} -----`], next)
+    .join('\n');
+}
+
 /** ESP 로그에서 연결확인 폴링 등 노이즈 제거 + 당일(YYYY-MM-DD) 라인만 유지 */
 function sanitizeEspLogText(text, day) {
   const lines = String(text || '').split(/\r?\n/);
@@ -1628,6 +1698,10 @@ function sanitizeEspLogText(text, day) {
     if (!t) continue;
     if (/^===== snapshot /.test(t)) continue;
     if (/^----- RAM/.test(t)) continue;
+    if (/^----- PC blackbox merge/.test(t)) {
+      kept.push(line);
+      continue;
+    }
     // PC 연결확인·버전/상태폴링 (문제사항 전송 시 도배 제거)
     if (/요청:\s*GET \/\s/i.test(line) || /요청:\s*GET \/ HTTP/i.test(line)) continue;
     if (/요청:\s*$/.test(t) || /요청:\s+$/.test(line)) continue;
@@ -1642,6 +1716,7 @@ function sanitizeEspLogText(text, day) {
   if (!day) return kept.join('\n').trim();
 
   const datedToday = kept.filter((line) => {
+    if (/^----- PC blackbox merge/.test(line.trim())) return true;
     const m = line.match(/(\d{4}-\d{2}-\d{2})\s+\d{2}:\d{2}:\d{2}/);
     return m && m[1] === day;
   });
@@ -1652,6 +1727,18 @@ function sanitizeEspLogText(text, day) {
   );
   if (hasAnyDateStamp) return ''; // 다른 날짜만 있음
   return kept.join('\n').trim();
+}
+
+function trimEspSnapBody(body, maxBytes) {
+  let out = body;
+  if (Buffer.byteLength(out, 'utf8') <= maxBytes) return out;
+  // 앞(오래된) 쪽을 잘라 최근·병합본 유지
+  const keepTarget = Math.floor(maxBytes * 0.85);
+  while (Buffer.byteLength(out, 'utf8') > keepTarget && out.length > 200) {
+    const cut = out.indexOf('\n', Math.floor(out.length * 0.15));
+    out = '...(앞부분 truncated — PC blackbox cap)...\n' + out.slice(cut > 0 ? cut + 1 : Math.floor(out.length * 0.15));
+  }
+  return out;
 }
 
 ipcMain.handle('blackbox:append-app-log', async (event, { message, ts } = {}) => {
@@ -1671,17 +1758,33 @@ ipcMain.handle('blackbox:save-esp-snapshot', async (event, { mac, ip, nickname, 
     const { dir, day } = blackboxDayDir();
     const safeMac = blackboxSafeMac(mac);
     const filePath = path.join(dir, `${safeMac}.esp.log`);
-    const cleaned = sanitizeEspLogText(logText, day);
-    // 누적 append 대신 최신 정제본으로 덮어씀 (부팅 로그·GET / 반복 저장 방지)
-    const header =
-      `===== snapshot ${new Date().toISOString()} ip=${ip || ''} nick=${nickname || ''} date=${day} =====\n`;
-    let body = header + (cleaned || '(정제 후 내용 없음)');
-    if (Buffer.byteLength(body, 'utf8') > BLACKBOX_MAX_ESP_SNAP_BYTES) {
-      body = body.slice(0, Math.floor(BLACKBOX_MAX_ESP_SNAP_BYTES * 0.9));
-      body += '\n...(truncated)...\n';
+    const incoming = sanitizeEspLogText(logText, day);
+
+    let existing = '';
+    if (fs.existsSync(filePath)) {
+      try {
+        existing = sanitizeEspLogText(fs.readFileSync(filePath, 'utf8'), day);
+      } catch (_) {
+        existing = '';
+      }
     }
+
+    // 덮어쓰기 금지: 당일 PC 스냅샷에 누적 merge (전원 리셋 대비)
+    const merged = mergeEspDayLogLines(existing, incoming);
+    const header =
+      `===== snapshot ${new Date().toISOString()} ip=${ip || ''} nick=${nickname || ''} date=${day} merged=1 =====\n`;
+    let body = header + (merged || '(정제 후 내용 없음)');
+    body = trimEspSnapBody(body, BLACKBOX_MAX_ESP_SNAP_BYTES);
     fs.writeFileSync(filePath, body.endsWith('\n') ? body : `${body}\n`, 'utf8');
-    return { ok: true, day, path: filePath, chars: cleaned.length };
+    return {
+      ok: true,
+      day,
+      path: filePath,
+      chars: merged.length,
+      prevChars: existing.length,
+      incomingChars: (incoming || '').length,
+      merged: merged.length !== (incoming || '').length || existing.length > 0
+    };
   } catch (e) {
     return { ok: false, error: e.message };
   }
@@ -1702,8 +1805,23 @@ ipcMain.handle('blackbox:read-day-bundle', async (event, { mac, date } = {}) => 
 
 ipcMain.handle('blackbox:sanitize-esp-log', async (event, { text, date } = {}) => {
   try {
-    const day = date || new Date().toISOString().slice(0, 10);
+    const day = date || blackboxLocalDay();
     return { ok: true, text: sanitizeEspLogText(text, day) };
+  } catch (e) {
+    return { ok: false, text: '', error: e.message };
+  }
+});
+
+ipcMain.handle('blackbox:merge-esp-logs', async (event, { texts, date } = {}) => {
+  try {
+    const day = date || blackboxLocalDay();
+    const list = Array.isArray(texts) ? texts : [];
+    let merged = '';
+    for (const t of list) {
+      const cleaned = sanitizeEspLogText(t, day);
+      merged = mergeEspDayLogLines(merged, cleaned);
+    }
+    return { ok: true, text: merged, day };
   } catch (e) {
     return { ok: false, text: '', error: e.message };
   }
