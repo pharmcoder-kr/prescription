@@ -1420,11 +1420,17 @@ app.get('/v1/admin/device-logs', async (req, res) => {
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 500, 1), 1000);
     const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 
-    // log_text는 목록에서 제외. user_message 컬럼이 없는 DB는 폴백 조회.
+    // 목록은 log_text 본문을 내려주지 않음. user_message 컬럼이 없으면 log_text에서 추출.
     const listColsWithMsg =
       'id, reported_at, pharmacy_name, username, nickname, mac, ip, firmware_version, firmware_model, hmi_version, user_message';
     const listColsLegacy =
-      'id, reported_at, pharmacy_name, username, nickname, mac, ip, firmware_version, firmware_model, hmi_version';
+      'id, reported_at, pharmacy_name, username, nickname, mac, ip, firmware_version, firmware_model, hmi_version, log_text';
+
+    const extractUserMessage = (logText) => {
+      const text = String(logText || '');
+      const m = text.match(/^\[사용자 메시지\]\n([\s\S]*?)\n\n\[ESP32 로그\]\n/);
+      return m ? m[1].trim() : '';
+    };
 
     let { data, error, count } = await supabase
       .from('device_logs')
@@ -1433,12 +1439,22 @@ app.get('/v1/admin/device-logs', async (req, res) => {
       .range(offset, offset + limit - 1);
 
     if (error && /user_message/.test(error.message || '')) {
-      console.warn('device_logs: user_message 컬럼 없음 → legacy select');
+      console.warn('device_logs: user_message 컬럼 없음 → log_text에서 메시지 추출');
       ({ data, error, count } = await supabase
         .from('device_logs')
         .select(listColsLegacy, { count: 'exact' })
         .order('reported_at', { ascending: false })
         .range(offset, offset + limit - 1));
+
+      if (!error && Array.isArray(data)) {
+        data = data.map((row) => {
+          const { log_text, ...rest } = row;
+          return {
+            ...rest,
+            user_message: extractUserMessage(log_text) || null
+          };
+        });
+      }
     }
 
     if (error) {
