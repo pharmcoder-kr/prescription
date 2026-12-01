@@ -1409,7 +1409,7 @@ app.post('/v1/device-logs', async (req, res) => {
   }
 });
 
-// 관리자: 디바이스 로그 조회
+// 관리자: 디바이스 로그 조회 (목록 — log_text 제외로 경량화)
 app.get('/v1/admin/device-logs', async (req, res) => {
   try {
     const apiKey = req.headers['x-admin-key'];
@@ -1417,12 +1417,15 @@ app.get('/v1/admin/device-logs', async (req, res) => {
       return res.status(403).json({ error: '관리자 인증 실패' });
     }
 
-    const limit = parseInt(req.query.limit) || 50;
-    const offset = parseInt(req.query.offset) || 0;
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 500, 1), 1000);
+    const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 
     const { data, error, count } = await supabase
       .from('device_logs')
-      .select('*', { count: 'exact' })
+      .select(
+        'id, reported_at, pharmacy_name, username, nickname, mac, ip, firmware_version, firmware_model, hmi_version, user_message',
+        { count: 'exact' }
+      )
       .order('reported_at', { ascending: false })
       .range(offset, offset + limit - 1);
 
@@ -1461,6 +1464,41 @@ app.get('/v1/admin/device-logs/:id', async (req, res) => {
   }
 });
 
+// 관리자: 디바이스 로그 삭제
+app.delete('/v1/admin/device-logs/:id', async (req, res) => {
+  try {
+    const apiKey = req.headers['x-admin-key'];
+    if (apiKey !== ADMIN_API_KEY) {
+      return res.status(403).json({ error: '관리자 인증 실패' });
+    }
+
+    const id = parseInt(req.params.id, 10);
+    if (!id) {
+      return res.status(400).json({ error: '유효하지 않은 로그 ID입니다.' });
+    }
+
+    const { data, error } = await supabase
+      .from('device_logs')
+      .delete()
+      .eq('id', id)
+      .select('id');
+
+    if (error) {
+      console.error('디바이스 로그 삭제 실패:', error);
+      return res.status(500).json({ error: '로그 삭제 실패' });
+    }
+
+    if (!data || data.length === 0) {
+      return res.status(404).json({ error: '로그를 찾을 수 없습니다.' });
+    }
+
+    res.json({ success: true, deleted: data[0].id });
+  } catch (error) {
+    console.error('디바이스 로그 삭제 오류:', error);
+    res.status(500).json({ error: '서버 오류' });
+  }
+});
+
 // ============================================
 // 서버 시작
 // ============================================
@@ -1485,6 +1523,7 @@ app.listen(PORT, () => {
   console.log('  POST /v1/device-logs');
   console.log('  GET  /v1/admin/device-logs');
   console.log('  GET  /v1/admin/device-logs/:id');
+  console.log('  DELETE /v1/admin/device-logs/:id');
   console.log('===========================================');
   console.log('📱 텔레그램 알림 설정:');
   if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) {
