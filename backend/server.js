@@ -1420,17 +1420,30 @@ app.get('/v1/admin/device-logs', async (req, res) => {
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 500, 1), 1000);
     const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 
-    const { data, error, count } = await supabase
+    // log_text는 목록에서 제외. user_message 컬럼이 없는 DB는 폴백 조회.
+    const listColsWithMsg =
+      'id, reported_at, pharmacy_name, username, nickname, mac, ip, firmware_version, firmware_model, hmi_version, user_message';
+    const listColsLegacy =
+      'id, reported_at, pharmacy_name, username, nickname, mac, ip, firmware_version, firmware_model, hmi_version';
+
+    let { data, error, count } = await supabase
       .from('device_logs')
-      .select(
-        'id, reported_at, pharmacy_name, username, nickname, mac, ip, firmware_version, firmware_model, hmi_version, user_message',
-        { count: 'exact' }
-      )
+      .select(listColsWithMsg, { count: 'exact' })
       .order('reported_at', { ascending: false })
       .range(offset, offset + limit - 1);
 
+    if (error && /user_message/.test(error.message || '')) {
+      console.warn('device_logs: user_message 컬럼 없음 → legacy select');
+      ({ data, error, count } = await supabase
+        .from('device_logs')
+        .select(listColsLegacy, { count: 'exact' })
+        .order('reported_at', { ascending: false })
+        .range(offset, offset + limit - 1));
+    }
+
     if (error) {
-      return res.status(500).json({ error: '로그 조회 실패' });
+      console.error('디바이스 로그 조회 실패:', error);
+      return res.status(500).json({ error: '로그 조회 실패', detail: error.message });
     }
 
     res.json({ success: true, logs: data, total: count });
