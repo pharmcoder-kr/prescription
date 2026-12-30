@@ -1076,7 +1076,8 @@ async function snapshotEspLogsForConnectedDevices() {
 /** 분주 접수 직후·완료 추정 시점에 스냅샷 (요청 줄 + 결과 줄 보존) */
 function scheduleEspBlackboxAfterDispense(mac) {
     if (!mac) return;
-    const delays = [5000, 45000, 120000]; // 5초·45초·2분
+    // 0ms: 접수 직후(리셋 전 PC에 남김). 이후는 펌프/결과 구간 보강
+    const delays = [0, 2000, 15000, 45000, 120000];
     for (const ms of delays) {
         setTimeout(() => {
             snapshotEspLogForDevice(mac, { force: true }).catch(() => {});
@@ -2439,6 +2440,7 @@ function getPrescriptionProgramLabel(program = prescriptionProgram) {
     if (program === 'pm3000') return 'PM3000, 팜플러스20';
     if (program === 'upam') return '유팜';
     if (program === 'epharm') return '이팜';
+    if (program === 'onpharm') return '온팜';
     return program || '알 수 없음';
 }
 
@@ -3000,6 +3002,224 @@ function parseJvpPrescriptionContent(content, filePath, receiptNumber) {
     };
 }
 
+/** 온팜(|JVPHEAD|/|JVMHEAD|) 양식 여부 */
+function isOnpharmPrescriptionContent(content) {
+    return isJvpPrescriptionContent(content);
+}
+
+function sliceOnpharmCp949Field(bytes, start, end) {
+    if (!bytes || bytes.length <= start) return '';
+    return iconv.decode(bytes.slice(start, Math.min(end, bytes.length)), 'cp949').trim();
+}
+
+/**
+ * 온팜 용량 필드 해석
+ * 예) "5  32.5   2.5   2.5   2.5   0     0"
+ *   - 앞 두 값: 투약일수 5, 1일 3회, 1회량 2.5mL
+ *   - 뒤 값: 아침 2.5 / 점심 2.5 / 저녁 2.5 / 취침 0 / 필요시 0
+ */
+function parseOnpharmDoseColumns(doseRaw) {
+    const text = String(doseRaw || '').trim();
+    if (!text || !/^[\d.\s]+$/.test(text)) return null;
+    const tokens = text.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return null;
+
+    const meals = {
+        morning: tokens.length > 2 ? parseDoseNumber(tokens[2]) : 0,
+        lunch: tokens.length > 3 ? parseDoseNumber(tokens[3]) : 0,
+        dinner: tokens.length > 4 ? parseDoseNumber(tokens[4]) : 0,
+        bedtime: tokens.length > 5 ? parseDoseNumber(tokens[5]) : 0,
+        prn: tokens.length > 6 ? parseDoseNumber(tokens[6]) : 0
+    };
+
+    let dose = parseJvpDoseText(tokens.slice(0, 2).join(' '));
+    if (!dose) {
+        const period = parseInt(tokens[0], 10) || 0;
+        const mealValues = [meals.morning, meals.lunch, meals.dinner, meals.bedtime, meals.prn];
+        const nonzero = mealValues.filter((v) => v > 0);
+        const volume = nonzero.length > 0 ? nonzero[0] : 0;
+        const daily = nonzero.length;
+        if (volume > 0 && daily >= 1 && daily <= 9 && period >= 1) {
+            dose = { volume, daily, period };
+        }
+    }
+    if (!dose) return null;
+    return { ...dose, meals };
+}
+
+function parseOnpharmDoseFallback(segmentAfterCode) {
+    const trimmed = String(segmentAfterCode || '').replace(/\bA1\b/g, ' ').trim();
+    const doseMatch = trimmed.match(/(\d[\d.\s]*)$/);
+    if (!doseMatch) return null;
+    return parseOnpharmDoseColumns(doseMatch[1]);
+}
+
+/** 온팜 고정폭 TXT → 환자/약물 구조 */
+function parseOnpharmPrescriptionContent(content, filePath, receiptNumber) {
+    const text = String(content || '');
+    const headStart = text.indexOf('|JVPHEAD|');
+    const headEnd = text.indexOf('|JVPEND|');
+    const bodyStart = text.indexOf('|JVMHEAD|');
+    const bodyEnd = text.indexOf('|JVMEND|');
+    if (headStart < 0 || headEnd < 0 || bodyStart < 0 || bodyEnd < 0) {
+        return null;
+    }
+
+    const headerText = text.slice(headStart + '|JVPHEAD|'.length, headEnd);
+    const bodyText = text.slice(bodyStart + '|JVMHEAD|'.length, bodyEnd);
+    const tokens = headerText.trim().split(/\s+/).filter(Boolean);
+
+    let institutionNumber = '';
+    let age = null;
+    let receiptDate = '';
+    let residentNumber = '';
+    let birthDate = '';
+    let patientName = '';
+    let gender = '';
+    let hospitalName = '';
+    let doctorName = '';
+
+    // 고정폭: 기관16 + 순번20 + 나이5 + 날짜9 + 주민40 + 생년월일20 + 여백60 + 이름20 + 성별40 + 병원40 + 의사
+    try {
+        const headerBytes = iconv.encode(headerText, 'cp949');
+        if (headerBytes.length >= 190) {
+            institutionNumber = sliceOnpharmCp949Field(headerBytes, 0, 16);
+            age = parseInt(sliceOnpharmCp949Field(headerBytes, 36, 41), 10) || null;
+            const dateRaw = sliceOnpharmCp949Field(headerBytes, 41, 50);
+            if (/^\d{8}$/.test(dateRaw)) {
+                receiptDate = `${dateRaw.slice(0, 4)}-${dateRaw.slice(4, 6)}-${dateRaw.slice(6, 8)}`;
+            }
+            residentNumber = sliceOnpharmCp949Field(headerBytes, 50, 90);
+            const birthRaw = sliceOnpharmCp949Field(headerBytes, 90, 110);
+            if (/^\d{8}$/.test(birthRaw)) {
+                birthDate = `${birthRaw.slice(0, 4)}-${birthRaw.slice(4, 6)}-${birthRaw.slice(6, 8)}`;
+            }
+            patientName = sliceOnpharmCp949Field(headerBytes, 170, 190);
+            gender = sliceOnpharmCp949Field(headerBytes, 190, 220);
+            hospitalName = sliceOnpharmCp949Field(headerBytes, 220, 260);
+            doctorName = sliceOnpharmCp949Field(headerBytes, 260, 300);
+        }
+    } catch (_) {
+        /* 토큰 보조 해석으로 진행 */
+    }
+
+    // 토큰 보조: [기관] [순번] [나이] [YYYYMMDD] [주민번호] [생년월일] [환자명] [성별] [병원] [의사]
+    if (!receiptDate && tokens.length > 3 && /^\d{8}$/.test(tokens[3])) {
+        receiptDate = `${tokens[3].slice(0, 4)}-${tokens[3].slice(4, 6)}-${tokens[3].slice(6, 8)}`;
+    }
+    if (!birthDate && tokens.length > 5 && /^\d{8}$/.test(tokens[5])) {
+        birthDate = `${tokens[5].slice(0, 4)}-${tokens[5].slice(4, 6)}-${tokens[5].slice(6, 8)}`;
+    }
+    if (!patientName && tokens.length > 6) patientName = tokens[6];
+    if (!age && tokens.length > 2) age = parseInt(tokens[2], 10) || null;
+    if (!institutionNumber && tokens.length > 0) institutionNumber = tokens[0];
+    if (!residentNumber && tokens.length > 4) residentNumber = tokens[4];
+    if (!gender && tokens.length > 7) gender = tokens[7];
+    if (!hospitalName && tokens.length > 8) hospitalName = tokens[8];
+    if (!doctorName && tokens.length > 9) doctorName = tokens[9];
+
+    let receiptTime = '';
+    if (receiptDate) {
+        try {
+            const stats = fs.statSync(filePath);
+            const stamp = stats.birthtime && stats.birthtime.getTime() > 0 ? stats.birthtime : stats.mtime;
+            receiptTime = `${receiptDate} ${moment(stamp).format('HH:mm:ss')}`;
+        } catch (_) {
+            receiptTime = `${receiptDate} 00:00:00`;
+        }
+    } else {
+        try {
+            const stats = fs.statSync(filePath);
+            receiptTime = moment(stats.birthtime.getTime() > 0 ? stats.birthtime : undefined).format('YYYY-MM-DD HH:mm:ss');
+        } catch (_) {
+            receiptTime = moment().format('YYYY-MM-DD HH:mm:ss');
+        }
+        receiptDate = receiptTime.slice(0, 10);
+    }
+
+    const medicines = [];
+    const codeRe = /[A-Za-z]\d{9}/g;
+    const codeMatches = [];
+    let codeMatch;
+    while ((codeMatch = codeRe.exec(bodyText)) !== null) {
+        codeMatches.push({ code: codeMatch[0], index: codeMatch.index });
+    }
+
+    codeMatches.forEach((item, index) => {
+        const segmentEnd = index + 1 < codeMatches.length ? codeMatches[index + 1].index : bodyText.length;
+        const segment = bodyText.slice(item.index, segmentEnd);
+        const pillCode = item.code.slice(1);
+
+        let pillName = '';
+        let dose = null;
+
+        try {
+            const segmentBytes = iconv.encode(segment, 'cp949');
+            if (segmentBytes.length >= 80) {
+                pillName = iconv.decode(segmentBytes.slice(16, 76), 'cp949').trim().replace(/\s+A1$/i, '').trim();
+                const doseRaw = segmentBytes.slice(76).toString('ascii');
+                dose = parseOnpharmDoseColumns(doseRaw);
+            }
+        } catch (_) {
+            dose = null;
+        }
+
+        if (!dose) {
+            const afterCode = segment.slice(item.code.length);
+            dose = parseOnpharmDoseFallback(afterCode);
+            if (!pillName) {
+                const trimmed = afterCode.replace(/\bA1\b/g, ' ').trim();
+                const doseMatch = trimmed.match(/(\d[\d.\s]*)$/);
+                pillName = doseMatch ? trimmed.slice(0, doseMatch.index).trim() : trimmed;
+            }
+        }
+
+        if (!dose || !pillName) {
+            logMessage(`온팜 약물 파싱 실패: 코드 ${pillCode} (약품명/용량 확인 필요)`);
+            return;
+        }
+
+        medicines.push({
+            pill_code: pillCode,
+            pill_name: pillName,
+            volume: dose.volume,
+            daily: dose.daily,
+            period: dose.period,
+            total: calcPrescriptionTotalMl(dose.volume, dose.daily, dose.period),
+            date: receiptDate,
+            line_number: index + 1,
+            morning: dose.meals ? dose.meals.morning : 0,
+            lunch: dose.meals ? dose.meals.lunch : 0,
+            dinner: dose.meals ? dose.meals.dinner : 0,
+            bedtime: dose.meals ? dose.meals.bedtime : 0,
+            prn: dose.meals ? dose.meals.prn : 0
+        });
+    });
+
+    if (!patientName && medicines.length === 0) {
+        return null;
+    }
+
+    return {
+        patient: {
+            name: patientName || '(이름 없음)',
+            receipt_time: receiptTime,
+            receipt_date: receiptDate,
+            receipt_number: receiptNumber,
+            parsed_at: moment().format('YYYY-MM-DD HH:mm:ss'),
+            age: age,
+            birth_date: birthDate,
+            resident_number: residentNumber,
+            institution_number: institutionNumber,
+            hospital_name: hospitalName,
+            doctor_name: doctorName,
+            gender: gender,
+            source_format: 'onpharm'
+        },
+        medicines
+    };
+}
+
 function listPrescriptionFilesInPath() {
     if (!prescriptionPath || !fs.existsSync(prescriptionPath)) return [];
     return fs.readdirSync(prescriptionPath)
@@ -3007,9 +3227,31 @@ function listPrescriptionFilesInPath() {
         .map((name) => path.join(prescriptionPath, name));
 }
 
-/** 파일에서 YYYYMMDD 날짜 추출 (PM3000/이팜: 파일명 앞 8자리, 유팜: OrderDt) */
+/** 파일에서 YYYYMMDD 날짜 추출 (PM3000/이팜: 파일명 앞 8자리, 온팜: 본문 날짜, 유팜: OrderDt) */
 function getPrescriptionFileDateKey(filePath) {
     const base = getPrescriptionReceiptNumberFromPath(filePath);
+    if (prescriptionProgram === 'onpharm') {
+        try {
+            const content = decodeKoreanPrescriptionText(fs.readFileSync(filePath)).content;
+            const headStart = content.indexOf('|JVPHEAD|');
+            const headEnd = content.indexOf('|JVPEND|');
+            if (headStart >= 0 && headEnd > headStart) {
+                const headerText = content.slice(headStart + '|JVPHEAD|'.length, headEnd);
+                try {
+                    const headerBytes = iconv.encode(headerText, 'cp949');
+                    const dateRaw = sliceOnpharmCp949Field(headerBytes, 41, 50);
+                    if (/^20\d{6}$/.test(dateRaw)) return dateRaw;
+                } catch (_) {
+                    /* 토큰 보조 */
+                }
+                const tokens = headerText.trim().split(/\s+/).filter(Boolean);
+                if (tokens.length > 3 && /^20\d{6}$/.test(tokens[3])) return tokens[3];
+            }
+        } catch (_) {
+            /* ignore */
+        }
+        return null;
+    }
     if (prescriptionProgram === 'pm3000' || prescriptionProgram === 'epharm') {
         const m = base.match(/^(\d{8})/);
         if (m) return m[1];
@@ -3628,6 +3870,29 @@ function parsePrescriptionFile(filePath) {
             parsedFiles.add(filePath);
             saveParsedFiles(); // parsedFiles 저장
             }
+
+        } else if (prescriptionProgram === 'onpharm') {
+            // 온팜 - JVP 고정폭 TXT (소문자 약품코드, 본문 YYYYMMDD, 아침/점심/저녁 용량)
+            const decoded = decodeKoreanPrescriptionText(buffer);
+            const content = decoded.content;
+            console.log(`🔤 온팜 TXT 디코딩: ${path.basename(filePath)} → ${decoded.encoding}`);
+            if (!isOnpharmPrescriptionContent(content)) {
+                logMessage(`온팜 TXT 파일 처방전연동 실패: JVP 양식이 아님 - ${path.basename(filePath)}`);
+                return;
+            }
+            const parsed = parseOnpharmPrescriptionContent(content, filePath, receiptNumber);
+            if (!parsed) {
+                logMessage(`온팜 TXT 파일 처방전연동 실패: 필수 정보 누락 - ${path.basename(filePath)}`);
+                return;
+            }
+            if (parsed.medicines.length === 0) {
+                logMessage(`온팜 TXT 파싱 경고: 약물 없음 - ${path.basename(filePath)} (환자: ${parsed.patient.name})`);
+            } else {
+                logMessage(`온팜 TXT 파싱 완료: ${parsed.patient.name}, 약물 ${parsed.medicines.length}건`);
+            }
+            parsedPrescriptions[receiptNumber] = parsed;
+            parsedFiles.add(filePath);
+            saveParsedFiles();
 
         } else if (prescriptionProgram === 'epharm') {
             // 이팜 - 구형 JVM TXT 또는 신규 DAT (CP949/UTF-8)
@@ -5196,7 +5461,13 @@ function processNewPrescriptionFile(filePath) {
         
         // 파일에서 날짜 추출
         let datePart = '';
-        if (prescriptionProgram === 'pm3000' || prescriptionProgram === 'epharm') {
+        if (prescriptionProgram === 'onpharm') {
+            // 온팜: 파일명 O+MMDD+순번, 날짜는 본문 YYYYMMDD
+            const parsedDate = parsedAfter && parsedAfter.patient && parsedAfter.patient.receipt_date
+                ? String(parsedAfter.patient.receipt_date).replace(/-/g, '')
+                : '';
+            datePart = /^20\d{6}$/.test(parsedDate) ? parsedDate : (getPrescriptionFileDateKey(filePath) || '');
+        } else if (prescriptionProgram === 'pm3000' || prescriptionProgram === 'epharm') {
             // PM3000/이팜: 20250625xxxxxx.txt 형식 (이팜은 본문 날짜로 보조)
             datePart = receiptNumber.substring(0, 8);
             if (prescriptionProgram === 'epharm' && !/^20\d{6}$/.test(datePart)) {
@@ -6342,14 +6613,16 @@ function createManualRow(initMac = null, initTotal = '') {
                 }
             }
             
-            // 성공 응답 처리
-            logMessage(`수동조제 응답: ${JSON.stringify(response.data)}`);
+            // 성공 응답 처리 (용량을 남겨 리셋 후에도 PC 앱 로그만으로 사고 접수 확인 가능)
+            logMessage(
+                `수동조제 응답: ${JSON.stringify(response.data)} mac=${selectedMac} vol=${total}mL ip=${device.ip}`
+            );
             
             // 모든 200 응답(BUSY 포함)을 성공으로 처리
             if (response.data === "BUSY") {
-                logMessage(`수동조제: 조제 중 - 대기열에 추가됨 (성공으로 처리)`);
+                logMessage(`수동조제: 조제 중 - 대기열에 추가됨 (성공으로 처리) vol=${total}mL`);
             } else {
-                logMessage(`수동조제: 데이터 전송 성공`);
+                logMessage(`수동조제: 데이터 전송 성공 vol=${total}mL`);
             }
             updateManualStatus(statusId, '완료');
             totalInput.value = '';
@@ -6359,7 +6632,7 @@ function createManualRow(initMac = null, initTotal = '') {
             dispensingDevices.delete(device.ip); // 조제 중인 기기 목록에서 제거
             updateStatus();
             saveManualRowsState();
-            // 당일 블랙박스: 분주 요청·결과 구간을 PC에 누적
+            // 당일 블랙박스: 접수 즉시 PC 스냅샷 (리셋 전 구간 보존)
             scheduleEspBlackboxAfterDispense(selectedMac);
             
         } catch (error) {

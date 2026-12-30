@@ -5,9 +5,9 @@ const path = require('path');
 const GITHUB_TOKEN = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
 const OWNER = 'pharmcoder-kr';
 const REPO = 'prescription';
-const VERSION = '1.3.61';
+const VERSION = '1.3.62';
 const TAG = `v${VERSION}`;
-const RELEASE_TITLE = `v${VERSION} - 당일 블랙박스 로그 보존 강화`;
+const RELEASE_TITLE = `v${VERSION} - 온팜 처방전 연동`;
 
 async function createRelease() {
   if (!GITHUB_TOKEN) {
@@ -16,24 +16,20 @@ async function createRelease() {
     process.exit(1);
   }
 
-  const releaseNotes = `## v${VERSION}: 당일 블랙박스 로그 보존 강화
+  const releaseNotes = `## v${VERSION}: 온팜 처방전 연동
 
 ### 주요 변경사항 (PC)
-- **ESP 스냅샷 merge 누적**: 전원 리셋 후 짧은 로그만 와도 PC에 쌓아 둔 오전~직전 기록을 덮어쓰지 않고 이어 붙입니다
-- **스냅샷 주기 단축**: 3분 → 90초
-- **이벤트 스냅샷**: 연결/재연결 직후, 분주 접수 후(5초·45초·2분) 자동 저장
-- **문제사항 전송**: \`병합(권장)\` 섹션을 추가해 실시간+PC누적본을 우선 포함
-- **날짜 폴더**: UTC가 아닌 로컬 날짜(\`YYYY-MM-DD\`)로 당일 디렉터리 관리
+- **처방조제프로그램에 온팜 추가**: 설정에서 온팜을 선택하면 온팜 TXT 처방전을 연동합니다
+- **온팜 JVP 양식 파싱**: \`|JVPHEAD|\`/\`|JVMHEAD|\` 고정폭 TXT에서 환자명, 접수일, 약품코드, 1회량·횟수·일수를 읽습니다
+- **용량 해석**: \`5  32.5\`는 5일·1일 3회·1회 2.5mL이며, 뒤의 \`2.5  2.5  2.5\`는 아침·점심·저녁 용량입니다
+- **파일명/날짜**: \`O122900211.txt\`처럼 파일명이 날짜로 시작하지 않아도 본문 \`YYYYMMDD\`로 접수일을 잡습니다
+- **분주 직후 블랙박스**: 접수 즉시 PC 스냅샷을 남겨 리셋 전 구간을 보존합니다
 
-### 권장 펌웨어
-- ESP FW **1.0.71**과 함께 사용하면 기기 LittleFS 당일 로그도 더 안정적으로 남습니다
-  - NTP 전 \`bootday\` → 당일 파일 merge
-  - 펌프 ON 직전·분주 직후 \`bbFlushNow()\`
-  - 리셋 사유 문자열 기록
+### 사용 방법
+- 설정 → 처방조제프로그램에서 **온팜**을 선택한 뒤, 온팜이 저장하는 TXT 폴더를 처방전 경로로 지정하세요
 
 ### 참고
-- PC 앱만 업데이트해도 스냅샷 merge·문제사항 병합본은 바로 적용됩니다
-- 펌웨어 1.0.71은 Arduino에서 별도 빌드/OTA 필요합니다
+- PM3000, 팜플러스20, 유팜, 이팜 연동은 기존과 동일합니다
 
 ## 설치 방법
 아래의 \`auto-syrup-setup-${VERSION}.exe\` 파일을 다운로드하여 실행하세요.
